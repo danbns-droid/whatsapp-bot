@@ -1,4 +1,4 @@
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers } from '@whiskeysockets/baileys';
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, Browsers, fetchLatestBaileysVersion } from '@whiskeysockets/baileys';
 import express from 'express';
 import cors from 'cors';
 import http from 'http';
@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, getDoc, setDoc } from 'firebase/firestore';
+import { getFirestore, doc, getDoc, setDoc, deleteDoc } from 'firebase/firestore';
 import { getDatabase, ref, get, set } from 'firebase/database';
 
 const app = express();
@@ -37,6 +37,7 @@ let sock = null;
 let latestQR = null;
 let isConnecting = false;
 let backupTimeout = null;
+let reconnectAttempts = 0;
 
 // ==========================================
 // מנגנון מטמון למניעת "בהמתנה להודעה זו" (Retry & Store)
@@ -49,7 +50,6 @@ const msgRetryCounterCache = {
     flushAll: () => retryCacheMap.clear()
 };
 
-// שמירת הודעות שנשלחו בזיכרון כדי לאפשר הצפנה מחדש במקרה של בקשת Retry מהלקוח
 const sentMessageStore = new Map();
 const MAX_STORED_MESSAGES = 200;
 
@@ -250,8 +250,11 @@ async function connectToWhatsApp() {
         await restoreSessionFromFirestore();
         
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
+        const { version, isLatest } = await fetchLatestBaileysVersion();
+        console.log(`🔄 Using WA Web version v${version.join('.')} (isLatest: ${isLatest})`);
 
         sock = makeWASocket({
+            version,
             auth: state,
             printQRInTerminal: false,
             browser: Browsers.ubuntu('Chrome'),
@@ -271,27 +274,44 @@ async function connectToWhatsApp() {
             triggerDebouncedBackup();
         });
 
-        sock.ev.on('connection.update', (update) => {
+        sock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
                 latestQR = qr;
+                reconnectAttempts = 0;
                 console.log('📱 New QR code generated. View it at your server URL /qr');
             }
 
             if (connection === 'open') {
                 isConnecting = false;
+                reconnectAttempts = 0;
                 console.log('WhatsApp connected successfully! 🚀');
                 latestQR = null;
                 triggerDebouncedBackup();
             } else if (connection === 'close') {
                 isConnecting = false;
-                const shouldReconnect = (lastDisconnect?.error)?.output?.statusCode !== DisconnectReason.loggedOut;
-                console.log('Connection closed. Reconnecting:', shouldReconnect);
-                if (shouldReconnect) {
+                const statusCode = (lastDisconnect?.error)?.output?.statusCode;
+                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+                console.log(`Connection closed (status: ${statusCode}). Reconnecting:`, shouldReconnect);
+
+                if (!shouldReconnect) {
+                    console.log('🧹 Logged out. Cleaning up local and Firestore session...');
+                    if (fs.existsSync(AUTH_DIR)) {
+                        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+                    }
+                    try {
+                        await deleteDoc(doc(db, "whatsapp_sessions", "main_session"));
+                    } catch (e) {}
+                    setTimeout(() => connectToWhatsApp(), 3000);
+                } else {
+                    reconnectAttempts++;
+                    // השהיה מדורגת למניעת לולאת חיבורים מהירה וחסימה (מתחיל ב-5 שניות ועד מקסימום 60 שניות)
+                    const delay = Math.min(5000 * Math.pow(1.5, reconnectAttempts - 1), 60000);
+                    console.log(`⏳ Waiting ${Math.round(delay / 1000)}s before reconnect attempt #${reconnectAttempts}...`);
                     setTimeout(() => {
                         connectToWhatsApp();
-                    }, 3000);
+                    }, delay);
                 }
             }
         });
@@ -300,7 +320,7 @@ async function connectToWhatsApp() {
         console.error('❌ Error in connectToWhatsApp:', error);
         setTimeout(() => {
             connectToWhatsApp();
-        }, 5000);
+        }, 15000);
     }
 }
 
