@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, getDoc, setDoc, deleteDoc, collection, getDocs } from 'firebase/firestore';
+import { getFirestore, doc, setDoc, deleteDoc, collection, getDocs } from 'firebase/firestore';
 import { getDatabase, ref, get, set } from 'firebase/database';
 
 const app = express();
@@ -18,6 +18,7 @@ const STUDIO_PHONE = '972504886580@s.whatsapp.net'; // מספר הוואטסאפ
 const AUTH_DIR = './auth_info_baileys';
 const SESSION_COLLECTION = 'whatsapp_sessions';
 const MAX_CHUNK_BASE64_BYTES = 700 * 1024; // סף בטוח מתחת למגבלת 1MB של Firestore
+const BACKUP_DEBOUNCE_MS = 12000;
 
 // הגדרת Firebase
 const firebaseConfig = {
@@ -38,7 +39,9 @@ const rtdb = getDatabase(firebaseApp);
 let sock = null;
 let latestQR = null;
 let isConnecting = false;
+let isBackingUp = false;
 let backupTimeout = null;
+let reconnectTimer = null;
 let reconnectAttempts = 0;
 
 // ==========================================
@@ -83,6 +86,47 @@ function logOutgoingMessage(to, text) {
 }
 // ==========================================
 
+function isSocketReady() {
+    return Boolean(sock && sock.user && !sock.ws?.isClosed);
+}
+
+async function waitForReadySocket(timeoutMs = 10000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+        if (isSocketReady()) return true;
+        await new Promise((r) => setTimeout(r, 400));
+    }
+    return isSocketReady();
+}
+
+async function sendWithRetry(jid, content, retries = 1) {
+    let lastError;
+    for (let attempt = 0; attempt <= retries; attempt++) {
+        const ready = await waitForReadySocket(10000);
+        if (!ready) {
+            lastError = new Error('הבוט מתנתק או מתחבר מחדש כעת');
+        } else {
+            try {
+                return await sock.sendMessage(jid, content);
+            } catch (err) {
+                lastError = err;
+            }
+        }
+        if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 2000));
+        }
+    }
+    throw lastError;
+}
+
+function scheduleReconnect(delayMs, fn) {
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        fn();
+    }, delayMs);
+}
+
 function clearLocalAuthDir() {
     if (fs.existsSync(AUTH_DIR)) {
         fs.rmSync(AUTH_DIR, { recursive: true, force: true });
@@ -94,6 +138,13 @@ async function clearFirestoreSession() {
     const snap = await getDocs(colRef);
     const deletions = snap.docs.map((d) => deleteDoc(d.ref));
     await Promise.all(deletions);
+}
+
+// סינון קבצים מיותרים/מתנפחים כדי לשמור על גיבוי מהיר ויציב
+function shouldBackupFile(fileName) {
+    if (fileName === 'creds.json') return true;
+    if (fileName.startsWith('pre-key-')) return false;
+    return true;
 }
 
 // שחזור סשן דחוס ומפוצל מ-Firestore
@@ -144,13 +195,13 @@ async function restoreSessionFromFirestore() {
 function triggerDebouncedBackup() {
     if (backupTimeout) clearTimeout(backupTimeout);
     backupTimeout = setTimeout(() => {
+        backupTimeout = null;
         backupSessionToFirestore();
-    }, 3000);
+    }, BACKUP_DEBOUNCE_MS);
 }
 
 function buildChunks(filesMap) {
     const entries = Object.entries(filesMap);
-    // שומרים קודם את creds.json ומפתחות ליבה, ואז שאר הקבצים
     entries.sort(([a], [b]) => {
         if (a === 'creds.json') return -1;
         if (b === 'creds.json') return 1;
@@ -184,6 +235,9 @@ function buildChunks(filesMap) {
 
 // גיבוי דחוס ומפוצל ל-Firestore כדי לעקוף את מגבלת 1MB למסמך
 async function backupSessionToFirestore() {
+    if (isBackingUp) return;
+    isBackingUp = true;
+
     try {
         if (!fs.existsSync(AUTH_DIR)) return;
         const files = fs.readdirSync(AUTH_DIR);
@@ -191,11 +245,14 @@ async function backupSessionToFirestore() {
 
         const sessionFiles = {};
         for (const file of files) {
+            if (!shouldBackupFile(file)) continue;
             const filePath = path.join(AUTH_DIR, file);
             if (fs.statSync(filePath).isFile()) {
                 sessionFiles[file] = fs.readFileSync(filePath, 'utf8');
             }
         }
+
+        if (Object.keys(sessionFiles).length === 0) return;
 
         const chunks = buildChunks(sessionFiles);
         const nowIso = new Date().toISOString();
@@ -211,7 +268,6 @@ async function backupSessionToFirestore() {
             });
         }
 
-        // ניקוי מסמכים ישנים (כולל main_session או צ'אנקים עודפים)
         const existingSnap = await getDocs(collection(db, SESSION_COLLECTION));
         const expectedIds = new Set(chunks.map((_, i) => `chunk_${i}`));
         const staleDeletes = existingSnap.docs
@@ -220,6 +276,8 @@ async function backupSessionToFirestore() {
         await Promise.all(staleDeletes);
     } catch (error) {
         console.error("❌ Failed to backup session to Firestore:", error.message);
+    } finally {
+        isBackingUp = false;
     }
 }
 
@@ -232,7 +290,7 @@ function formatDateToShort(dateString) {
 }
 
 async function checkAndSendReminders() {
-    if (!sock || !sock.user || sock.ws?.isClosed) return;
+    if (!isSocketReady()) return;
 
     try {
         const now = new Date();
@@ -272,7 +330,7 @@ async function checkAndSendReminders() {
 
                     const reminderText = `שלום ${app.clientName || 'לקוחה יקרה'}, מזכירים לך באהבה על התור שלך מחר (${formatDateToShort(app.date)}) בשעה ${app.time} לשירות ${app.serviceName || 'בסטודיו'}.\n📍 כתובת: רחוב החצב 40, זכרון יעקב (מימין בגינה העליונה).\nמחכים לך! Yulas Studio ✨`;
 
-                    const sentMsg = await sock.sendMessage(clientJid, { text: reminderText });
+                    const sentMsg = await sendWithRetry(clientJid, { text: reminderText }, 1);
                     saveMessageToStore(sentMsg, reminderText);
                     logOutgoingMessage(clientJid, reminderText);
                     console.log(`✅ Reminder successfully sent to client: ${app.clientName} (${phone}) for tomorrow (${tomorrowStr}).`);
@@ -305,7 +363,7 @@ async function connectToWhatsApp() {
             try {
                 sock.ev.removeAllListeners('connection.update');
                 sock.ev.removeAllListeners('creds.update');
-                sock.ws.close();
+                sock.ws?.close();
             } catch (e) {}
             sock = null;
         }
@@ -364,23 +422,19 @@ async function connectToWhatsApp() {
                     try {
                         await clearFirestoreSession();
                     } catch (e) {}
-                    setTimeout(() => connectToWhatsApp(), 3000);
+                    scheduleReconnect(3000, connectToWhatsApp);
                 } else {
                     reconnectAttempts++;
                     const delay = Math.min(5000 * Math.pow(1.5, reconnectAttempts - 1), 60000);
                     console.log(`⏳ Waiting ${Math.round(delay / 1000)}s before reconnect attempt #${reconnectAttempts}...`);
-                    setTimeout(() => {
-                        connectToWhatsApp();
-                    }, delay);
+                    scheduleReconnect(delay, connectToWhatsApp);
                 }
             }
         });
     } catch (error) {
         isConnecting = false;
         console.error('❌ Error in connectToWhatsApp:', error);
-        setTimeout(() => {
-            connectToWhatsApp();
-        }, 15000);
+        scheduleReconnect(15000, connectToWhatsApp);
     }
 }
 
@@ -391,10 +445,8 @@ app.get('/api/status', (req, res) => {
     res.header('Access-Control-Allow-Origin', '*');
     res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
 
-    const isConnected = Boolean(sock && sock.user && !sock.ws?.isClosed);
-
     res.json({
-        status: isConnected ? 'online' : 'offline',
+        status: isSocketReady() ? 'online' : 'offline',
         uptime: Math.floor(process.uptime()),
         timestamp: new Date().toISOString(),
         logs: sentMessagesLog
@@ -433,8 +485,9 @@ app.get('/qr', (req, res) => {
 });
 
 app.post('/send-appointment', async (req, res) => {
-    if (!sock) {
-        return res.status(500).json({ success: false, error: 'הבוט עדיין מתחבר לוואטסאפ, נסה שוב בעוד רגע' });
+    const ready = await waitForReadySocket(10000);
+    if (!ready) {
+        return res.status(503).json({ success: false, error: 'הבוט מתחבר מחדש כעת, נסה שוב בעוד כמה שניות' });
     }
 
     const { phone, name, date, time, serviceName, appointmentId, note } = req.body;
@@ -470,11 +523,11 @@ app.post('/send-appointment', async (req, res) => {
                         (note ? `\n💬 הערה: ${note}` : '');
 
     try {
-        const sentClientMsg = await sock.sendMessage(clientJid, { text: clientMessage });
+        const sentClientMsg = await sendWithRetry(clientJid, { text: clientMessage }, 1);
         saveMessageToStore(sentClientMsg, clientMessage);
         logOutgoingMessage(clientJid, clientMessage);
 
-        const sentStudioMsg = await sock.sendMessage(STUDIO_PHONE, { text: studioMessage });
+        const sentStudioMsg = await sendWithRetry(STUDIO_PHONE, { text: studioMessage }, 1);
         saveMessageToStore(sentStudioMsg, studioMessage);
         logOutgoingMessage(STUDIO_PHONE, studioMessage);
 
@@ -488,19 +541,20 @@ app.post('/send-appointment', async (req, res) => {
 });
 
 app.post('/send-inquiry', async (req, res) => {
-    if (!sock) {
-        return res.status(500).json({ success: false, error: 'הבוט עדיין מתחבר לוואטסאפ, נסה שוב בעוד רגע' });
+    const ready = await waitForReadySocket(10000);
+    if (!ready) {
+        return res.status(503).json({ success: false, error: 'הבוט מתחבר מחדש כעת, נסה שוב בעוד כמה שניות' });
     }
 
     const { phone, name, description } = req.body;
 
-    let studioMessage = `✉️ *פנייה חדשה התקבלה מהאתר!* ✉️\n\n` +
-                        `👤 שם: ${name}\n` +
-                        `📞 טלפון: ${phone}\n` +
-                        `💬 תוכן הפנייה:\n${description}`;
+    const studioMessage = `✉️ *פנייה חדשה התקבלה מהאתר!* ✉️\n\n` +
+                          `👤 שם: ${name || 'לא צוין'}\n` +
+                          `📞 טלפון: ${phone || 'לא צוין'}\n` +
+                          `💬 תוכן הפנייה:\n${description || ''}`;
 
     try {
-        const sentStudioMsg = await sock.sendMessage(STUDIO_PHONE, { text: studioMessage });
+        const sentStudioMsg = await sendWithRetry(STUDIO_PHONE, { text: studioMessage }, 1);
         saveMessageToStore(sentStudioMsg, studioMessage);
         logOutgoingMessage(STUDIO_PHONE, studioMessage);
 
