@@ -140,10 +140,8 @@ async function clearFirestoreSession() {
     await Promise.all(deletions);
 }
 
-// סינון קבצים מיותרים/מתנפחים כדי לשמור על גיבוי מהיר ויציב
-function shouldBackupFile(fileName) {
-    if (fileName === 'creds.json') return true;
-    if (fileName.startsWith('pre-key-')) return false;
+// שומרים את כל קובצי הסשן כולל pre-key-* כדי למנוע שגיאות פענוח של Signal
+function shouldBackupFile(_fileName) {
     return true;
 }
 
@@ -485,6 +483,8 @@ app.get('/qr', (req, res) => {
 });
 
 app.post('/send-appointment', async (req, res) => {
+    console.log('📩 /send-appointment hit:', req.body?.phone);
+
     const ready = await waitForReadySocket(10000);
     if (!ready) {
         return res.status(503).json({ success: false, error: 'הבוט מתחבר מחדש כעת, נסה שוב בעוד כמה שניות' });
@@ -541,6 +541,8 @@ app.post('/send-appointment', async (req, res) => {
 });
 
 app.post('/send-inquiry', async (req, res) => {
+    console.log('📩 /send-inquiry hit:', req.body?.phone);
+
     const ready = await waitForReadySocket(10000);
     if (!ready) {
         return res.status(503).json({ success: false, error: 'הבוט מתחבר מחדש כעת, נסה שוב בעוד כמה שניות' });
