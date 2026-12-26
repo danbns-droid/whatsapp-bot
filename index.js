@@ -6,7 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, getDoc, setDoc, deleteDoc } from 'firebase/firestore';
+import { getFirestore, doc, getDoc, setDoc, deleteDoc, collection, getDocs } from 'firebase/firestore';
 import { getDatabase, ref, get, set } from 'firebase/database';
 
 const app = express();
@@ -16,6 +16,8 @@ app.use(express.json());
 const server = http.createServer(app);
 const STUDIO_PHONE = '972504886580@s.whatsapp.net'; // מספר הוואטסאפ של הסטודיו
 const AUTH_DIR = './auth_info_baileys';
+const SESSION_COLLECTION = 'whatsapp_sessions';
+const MAX_CHUNK_BASE64_BYTES = 700 * 1024; // סף בטוח מתחת למגבלת 1MB של Firestore
 
 // הגדרת Firebase
 const firebaseConfig = {
@@ -81,40 +83,58 @@ function logOutgoingMessage(to, text) {
 }
 // ==========================================
 
-// שחזור סשן דחוס מ-Firestore
+function clearLocalAuthDir() {
+    if (fs.existsSync(AUTH_DIR)) {
+        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
+    }
+}
+
+async function clearFirestoreSession() {
+    const colRef = collection(db, SESSION_COLLECTION);
+    const snap = await getDocs(colRef);
+    const deletions = snap.docs.map((d) => deleteDoc(d.ref));
+    await Promise.all(deletions);
+}
+
+// שחזור סשן דחוס ומפוצל מ-Firestore
 async function restoreSessionFromFirestore() {
     try {
-        const docRef = doc(db, "whatsapp_sessions", "main_session");
-        const docSnap = await getDoc(docRef);
-        
-        if (!docSnap.exists()) {
+        const colRef = collection(db, SESSION_COLLECTION);
+        const snap = await getDocs(colRef);
+
+        if (snap.empty) {
             console.log("ℹ️ No session found in Firestore.");
             return;
         }
 
-        const data = docSnap.data();
-        let sessionFiles = {};
+        const mergedFiles = {};
 
-        if (data.compressedData) {
-            const buffer = Buffer.from(data.compressedData, 'base64');
-            const decompressed = zlib.gunzipSync(buffer).toString('utf8');
-            sessionFiles = JSON.parse(decompressed);
-        } else if (data.files) {
-            sessionFiles = data.files;
+        for (const docSnap of snap.docs) {
+            const data = docSnap.data();
+            let sessionFiles = {};
+
+            if (data.compressedData) {
+                const buffer = Buffer.from(data.compressedData, 'base64');
+                const decompressed = zlib.gunzipSync(buffer).toString('utf8');
+                sessionFiles = JSON.parse(decompressed);
+            } else if (data.files) {
+                sessionFiles = data.files;
+            }
+
+            Object.assign(mergedFiles, sessionFiles);
         }
 
-        const fileNames = Object.keys(sessionFiles);
+        const fileNames = Object.keys(mergedFiles);
         if (fileNames.length === 0) return;
 
-        if (!fs.existsSync(AUTH_DIR)) {
-            fs.mkdirSync(AUTH_DIR, { recursive: true });
-        }
+        clearLocalAuthDir();
+        fs.mkdirSync(AUTH_DIR, { recursive: true });
 
         for (const fileName of fileNames) {
-            fs.writeFileSync(path.join(AUTH_DIR, fileName), sessionFiles[fileName]);
+            fs.writeFileSync(path.join(AUTH_DIR, fileName), mergedFiles[fileName]);
         }
 
-        console.log(`✅ Successfully restored ${fileNames.length} session files from Firestore (Compressed)!`);
+        console.log(`✅ Successfully restored ${fileNames.length} session files from Firestore (Chunked Gzip)!`);
     } catch (error) {
         console.error("❌ Failed to restore session from Firestore:", error.message);
     }
@@ -125,10 +145,44 @@ function triggerDebouncedBackup() {
     if (backupTimeout) clearTimeout(backupTimeout);
     backupTimeout = setTimeout(() => {
         backupSessionToFirestore();
-    }, 2000);
+    }, 3000);
 }
 
-// גיבוי דחוס ב-Gzip למסמך יחיד ב-Firestore
+function buildChunks(filesMap) {
+    const entries = Object.entries(filesMap);
+    // שומרים קודם את creds.json ומפתחות ליבה, ואז שאר הקבצים
+    entries.sort(([a], [b]) => {
+        if (a === 'creds.json') return -1;
+        if (b === 'creds.json') return 1;
+        return a.localeCompare(b);
+    });
+
+    const chunks = [];
+    let current = {};
+
+    for (const [name, content] of entries) {
+        const candidate = { ...current, [name]: content };
+        const compressedBase64 = zlib.gzipSync(JSON.stringify(candidate)).toString('base64');
+        const byteLength = Buffer.byteLength(compressedBase64, 'utf8');
+
+        if (byteLength > MAX_CHUNK_BASE64_BYTES && Object.keys(current).length > 0) {
+            const currentBase64 = zlib.gzipSync(JSON.stringify(current)).toString('base64');
+            chunks.push({ compressedData: currentBase64, fileCount: Object.keys(current).length });
+            current = { [name]: content };
+        } else {
+            current = candidate;
+        }
+    }
+
+    if (Object.keys(current).length > 0) {
+        const currentBase64 = zlib.gzipSync(JSON.stringify(current)).toString('base64');
+        chunks.push({ compressedData: currentBase64, fileCount: Object.keys(current).length });
+    }
+
+    return chunks;
+}
+
+// גיבוי דחוס ומפוצל ל-Firestore כדי לעקוף את מגבלת 1MB למסמך
 async function backupSessionToFirestore() {
     try {
         if (!fs.existsSync(AUTH_DIR)) return;
@@ -143,14 +197,27 @@ async function backupSessionToFirestore() {
             }
         }
 
-        const jsonString = JSON.stringify(sessionFiles);
-        const compressedBase64 = zlib.gzipSync(jsonString).toString('base64');
+        const chunks = buildChunks(sessionFiles);
+        const nowIso = new Date().toISOString();
 
-        await setDoc(doc(db, "whatsapp_sessions", "main_session"), {
-            compressedData: compressedBase64,
-            fileCount: files.length,
-            updatedAt: new Date().toISOString()
-        });
+        for (let i = 0; i < chunks.length; i++) {
+            const chunkId = `chunk_${i}`;
+            await setDoc(doc(db, SESSION_COLLECTION, chunkId), {
+                compressedData: chunks[i].compressedData,
+                fileCount: chunks[i].fileCount,
+                chunkIndex: i,
+                totalChunks: chunks.length,
+                updatedAt: nowIso
+            });
+        }
+
+        // ניקוי מסמכים ישנים (כולל main_session או צ'אנקים עודפים)
+        const existingSnap = await getDocs(collection(db, SESSION_COLLECTION));
+        const expectedIds = new Set(chunks.map((_, i) => `chunk_${i}`));
+        const staleDeletes = existingSnap.docs
+            .filter((d) => !expectedIds.has(d.id))
+            .map((d) => deleteDoc(d.ref));
+        await Promise.all(staleDeletes);
     } catch (error) {
         console.error("❌ Failed to backup session to Firestore:", error.message);
     }
@@ -160,7 +227,7 @@ async function backupSessionToFirestore() {
 // מנגנון תזכורות אוטומטיות (08:00 - 09:00 בבוקר)
 // ==========================================
 function formatDateToShort(dateString) {
-    const parts = dateString.split('-'); 
+    const parts = dateString.split('-');
     return parts.length === 3 ? `${parts[2]}/${parts[1]}/${parts[0]}` : dateString;
 }
 
@@ -173,17 +240,15 @@ async function checkAndSendReminders() {
         const israelDate = new Date(israelTimeStr);
         const hours = israelDate.getHours();
 
-        // רץ אך ורק בין השעות 08:00 ל-09:00 בבוקר
         if (hours !== 8) return;
 
-        // חישוב תאריך מחר (YYYY-MM-DD) לפי שעון ישראל
         const tomorrow = new Date(israelDate);
         tomorrow.setDate(tomorrow.getDate() + 1);
         const tomorrowStr = tomorrow.toISOString().split('T')[0];
 
         const appointmentsRef = ref(rtdb, 'yulas_data/appointments');
         const snapshot = await get(appointmentsRef);
-        
+
         if (!snapshot.exists()) return;
         const appointments = snapshot.val();
 
@@ -193,12 +258,11 @@ async function checkAndSendReminders() {
 
         for (let i = 0; i < appointments.length; i++) {
             const app = appointments[i];
-            
+
             if (app && app.date === tomorrowStr && !app.reminderSent && app.time) {
                 const appDateTime = new Date(`${app.date}T${app.time}:00`);
                 const diffHours = (appDateTime - now) / (1000 * 60 * 60);
 
-                // שליחה אך ורק אם הזמן לפגישה הוא 24 שעות ומעלה
                 if (diffHours >= 24) {
                     let phone = app.phone.replace(/\D/g, '');
                     if (phone.startsWith('0')) {
@@ -224,7 +288,6 @@ async function checkAndSendReminders() {
         if (updated) {
             await set(ref(rtdb, 'yulas_data/appointments'), appointments);
         }
-
     } catch (error) {
         console.error("❌ Error in checkAndSendReminders:", error.message);
     }
@@ -248,7 +311,7 @@ async function connectToWhatsApp() {
         }
 
         await restoreSessionFromFirestore();
-        
+
         const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
         const { version, isLatest } = await fetchLatestBaileysVersion();
         console.log(`🔄 Using WA Web version v${version.join('.')} (isLatest: ${isLatest})`);
@@ -292,21 +355,18 @@ async function connectToWhatsApp() {
             } else if (connection === 'close') {
                 isConnecting = false;
                 const statusCode = (lastDisconnect?.error)?.output?.statusCode;
-                const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
+                const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401;
                 console.log(`Connection closed (status: ${statusCode}). Reconnecting:`, shouldReconnect);
 
                 if (!shouldReconnect) {
-                    console.log('🧹 Logged out. Cleaning up local and Firestore session...');
-                    if (fs.existsSync(AUTH_DIR)) {
-                        fs.rmSync(AUTH_DIR, { recursive: true, force: true });
-                    }
+                    console.log('🧹 Logged out or unauthorized. Cleaning up local and Firestore session...');
+                    clearLocalAuthDir();
                     try {
-                        await deleteDoc(doc(db, "whatsapp_sessions", "main_session"));
+                        await clearFirestoreSession();
                     } catch (e) {}
                     setTimeout(() => connectToWhatsApp(), 3000);
                 } else {
                     reconnectAttempts++;
-                    // השהיה מדורגת למניעת לולאת חיבורים מהירה וחסימה (מתחיל ב-5 שניות ועד מקסימום 60 שניות)
                     const delay = Math.min(5000 * Math.pow(1.5, reconnectAttempts - 1), 60000);
                     console.log(`⏳ Waiting ${Math.round(delay / 1000)}s before reconnect attempt #${reconnectAttempts}...`);
                     setTimeout(() => {
@@ -354,7 +414,7 @@ app.get('/qr', (req, res) => {
     }
 
     const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=${encodeURIComponent(latestQR)}`;
-    
+
     res.send(`
         <html dir="rtl">
             <body style="font-family: Arial; text-align: center; margin-top: 40px; background-color: #f4f4f9;">
@@ -378,7 +438,7 @@ app.post('/send-appointment', async (req, res) => {
     }
 
     const { phone, name, date, time, serviceName, appointmentId, note } = req.body;
-    
+
     if (!phone) {
         return res.status(400).json({ success: false, error: 'מספר טלפון חסר' });
     }
@@ -417,7 +477,7 @@ app.post('/send-appointment', async (req, res) => {
         const sentStudioMsg = await sock.sendMessage(STUDIO_PHONE, { text: studioMessage });
         saveMessageToStore(sentStudioMsg, studioMessage);
         logOutgoingMessage(STUDIO_PHONE, studioMessage);
-        
+
         console.log(`✅ Appointment notification successfully sent to client (${formattedPhone}) and studio.`);
 
         res.status(200).json({ success: true, message: 'הודעות נשלחו בהצלחה' });
@@ -443,7 +503,7 @@ app.post('/send-inquiry', async (req, res) => {
         const sentStudioMsg = await sock.sendMessage(STUDIO_PHONE, { text: studioMessage });
         saveMessageToStore(sentStudioMsg, studioMessage);
         logOutgoingMessage(STUDIO_PHONE, studioMessage);
-        
+
         console.log(`✅ New website inquiry successfully sent to studio from: ${name} (${phone})`);
 
         res.status(200).json({ success: true, message: 'פנייה נשלחה לוואטסאפ של הסטודיו' });
