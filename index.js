@@ -384,7 +384,7 @@ async function checkAndSendReminders() {
                     }
                     const clientJid = phone + '@s.whatsapp.net';
 
-                    const reminderText = `שלום ${appt.clientName || 'לקוחה יקרה'}, מזכירים לך באהבה על התור שלך מחר (${formatDateToShort(appt.date)}) בשעה ${appt.time} לשירות ${appt.serviceName || 'בסטודיו'}.\n📍 כתובת: רחוב החצב 40, זכרון יעקב (מימין בגינה העליונה).\nמחכים לך! Yulas Studio ✨`;
+                    const reminderText = `שלום ${appt.clientName || 'לקוחה יקרה'}, מזכירים לך באהבה על התור שלך מחר (${formatDateToShort(app.date)}) בשעה ${app.time} לשירות ${appt.serviceName || 'בסטודיו'}.\n📍 כתובת: רחוב החצב 40, זכרון יעקב (מימין בגינה העליונה).\nמחכים לך! Yulas Studio ✨`;
 
                     const sentMsg = await sendWithRetry(clientJid, { text: reminderText }, 1);
                     saveMessageToStore(sentMsg, reminderText);
@@ -473,10 +473,6 @@ async function connectToWhatsApp() {
                 const statusCode = (lastDisconnect?.error)?.output?.statusCode;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401;
                 console.log(`Connection closed (status: ${statusCode}). Reconnecting:`, shouldReconnect);
-
-                if (sock === newSock) {
-                    sock = null;
-                }
 
                 if (!shouldReconnect) {
                     console.log('🧹 Logged out or unauthorized. Cleaning up local and Firestore session...');
@@ -579,26 +575,26 @@ app.post('/send-appointment', async (req, res) => {
     }
     clientMessage += `מחכים לך בסטודיו! Yulas Studio`;
 
-    let studioMessage = `🚨 *תור חדש נקבע בסטודיו!* 🚨\n\n` +
-                        `👤 שם: ${name}\n` +
-                        `📞 טלפון: ${phone}\n` +
-                        `💅 שירות: ${serviceName}\n` +
-                        `📅 תאריך ושעה: ${date} בשעה ${time}\n` +
-                        `🔑 קוד תור: ${appointmentId}` +
-                        (note ? `\n💬 הערה: ${note}` : '');
-
     try {
         const sentClientMsg = await sendWithRetry(clientJid, { text: clientMessage }, 1);
         saveMessageToStore(sentClientMsg, clientMessage);
         logOutgoingMessage(clientJid, clientMessage);
 
-        const sentStudioMsg = await sendWithRetry(STUDIO_PHONE, { text: studioMessage }, 1);
-        saveMessageToStore(sentStudioMsg, studioMessage);
-        logOutgoingMessage(STUDIO_PHONE, studioMessage);
+        // מושבת זמנית לבדיקת השתקת התראות באייפון (שליחה עצמית ל-STUDIO_PHONE)
+        // const studioMessage = `🚨 *תור חדש נקבע בסטודיו!* 🚨\n\n` +
+        //                     `👤 שם: ${name}\n` +
+        //                     `📞 טלפון: ${phone}\n` +
+        //                     `💅 שירות: ${serviceName}\n` +
+        //                     `📅 תאריך ושעה: ${date} בשעה ${time}\n` +
+        //                     `🔑 קוד תור: ${appointmentId}` +
+        //                     (note ? `\n💬 הערה: ${note}` : '');
+        // const sentStudioMsg = await sendWithRetry(STUDIO_PHONE, { text: studioMessage }, 1);
+        // saveMessageToStore(sentStudioMsg, studioMessage);
+        // logOutgoingMessage(STUDIO_PHONE, studioMessage);
 
-        console.log(`✅ Appointment notification successfully sent to client (${formattedPhone}) and studio.`);
+        console.log(`✅ Appointment notification successfully sent to client (${formattedPhone}). Studio self-alert skipped.`);
 
-        res.status(200).json({ success: true, message: 'הודעות נשלחו בהצלחה' });
+        res.status(200).json({ success: true, message: 'הודעה נשלחה ללקוחה בהצלחה' });
     } catch (error) {
         console.error('❌ Failed to send appointment WhatsApp message:', error);
         res.status(500).json({ success: false, error: error.message });
