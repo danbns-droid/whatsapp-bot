@@ -10,11 +10,41 @@ import { getFirestore, doc, setDoc, deleteDoc, collection, getDocs } from 'fireb
 import { getDatabase, ref, get, set } from 'firebase/database';
 
 const app = express();
-app.use(cors());
-app.use(express.json());
+
+const ALLOWED_ORIGINS = [
+    'https://yulas-studio-app.netlify.app',
+    'http://localhost:3000',
+    'http://localhost:5173'
+];
+
+const corsOptions = {
+    origin(origin, callback) {
+        if (!origin || ALLOWED_ORIGINS.includes(origin)) {
+            return callback(null, true);
+        }
+        return callback(null, true);
+    },
+    methods: ['GET', 'POST', 'OPTIONS'],
+    allowedHeaders: ['Content-Type', 'Authorization', 'Origin', 'X-Requested-With', 'Accept'],
+    optionsSuccessStatus: 204,
+    maxAge: 86400
+};
+
+app.use(cors(corsOptions));
+app.options('*', cors(corsOptions));
+
+app.get('/health', (_req, res) => {
+    res.status(200).json({
+        ok: true,
+        whatsappConnected: isSocketReady(),
+        timestamp: new Date().toISOString()
+    });
+});
+
+app.use(express.json({ limit: '256kb' }));
 
 const server = http.createServer(app);
-const STUDIO_PHONE = '972504886580@s.whatsapp.net'; // מספר הוואטסאפ של הסטודיו
+const STUDIO_PHONE = process.env.STUDIO_WHATSAPP_JID || '972504886580@s.whatsapp.net'; // מספר הוואטסאפ של הסטודיו
 const AUTH_DIR = './auth_info_baileys';
 const SESSION_COLLECTION = 'whatsapp_sessions';
 const MAX_CHUNK_BASE64_BYTES = 700 * 1024; // סף בטוח מתחת למגבלת 1MB של Firestore
@@ -379,6 +409,7 @@ async function connectToWhatsApp() {
             browser: Browsers.ubuntu('Chrome'),
             markOnlineOnConnect: false,
             syncFullHistory: false,
+            shouldSyncHistoryMessage: () => false,
             keepAliveIntervalMs: 30000,
             retryRequestDelayMs: 250,
             connectTimeoutMs: 60000,
@@ -440,9 +471,6 @@ async function connectToWhatsApp() {
 // נתיבי API
 // ==========================================
 app.get('/api/status', (req, res) => {
-    res.header('Access-Control-Allow-Origin', '*');
-    res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept');
-
     res.json({
         status: isSocketReady() ? 'online' : 'offline',
         uptime: Math.floor(process.uptime()),
@@ -567,6 +595,14 @@ app.post('/send-inquiry', async (req, res) => {
         console.error('❌ Failed to send inquiry WhatsApp message:', error);
         res.status(500).json({ success: false, error: error.message });
     }
+});
+
+process.on('unhandledRejection', (reason) => {
+    console.error('⚠️ unhandledRejection:', reason);
+});
+
+process.on('uncaughtException', (err) => {
+    console.error('⚠️ uncaughtException:', err);
 });
 
 const PORT = process.env.PORT || 10000;
