@@ -37,6 +37,7 @@ app.get('/health', (_req, res) => {
     res.status(200).json({
         ok: true,
         whatsappConnected: isSocketReady(),
+        isConnecting,
         timestamp: new Date().toISOString()
     });
 });
@@ -149,12 +150,39 @@ async function sendWithRetry(jid, content, retries = 1) {
     throw lastError;
 }
 
+function clearReconnectTimer() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+}
+
 function scheduleReconnect(delayMs, fn) {
-    if (reconnectTimer) clearTimeout(reconnectTimer);
+    clearReconnectTimer();
     reconnectTimer = setTimeout(() => {
         reconnectTimer = null;
         fn();
     }, delayMs);
+}
+
+async function cleanupSocket() {
+    if (!sock) return;
+
+    const currentSock = sock;
+    sock = null;
+
+    try {
+        currentSock.ev.removeAllListeners('connection.update');
+        currentSock.ev.removeAllListeners('creds.update');
+    } catch (e) {}
+
+    try {
+        if (typeof currentSock.end === 'function') {
+            await currentSock.end(undefined);
+        } else {
+            currentSock.ws?.close();
+        }
+    } catch (e) {}
 }
 
 function clearLocalAuthDir() {
@@ -343,30 +371,30 @@ async function checkAndSendReminders() {
         let updated = false;
 
         for (let i = 0; i < appointments.length; i++) {
-            const app = appointments[i];
+            const appt = appointments[i];
 
-            if (app && app.date === tomorrowStr && !app.reminderSent && app.time) {
-                const appDateTime = new Date(`${app.date}T${app.time}:00`);
+            if (appt && appt.date === tomorrowStr && !appt.reminderSent && appt.time) {
+                const appDateTime = new Date(`${appt.date}T${appt.time}:00`);
                 const diffHours = (appDateTime - now) / (1000 * 60 * 60);
 
                 if (diffHours >= 24) {
-                    let phone = app.phone.replace(/\D/g, '');
+                    let phone = appt.phone.replace(/\D/g, '');
                     if (phone.startsWith('0')) {
                         phone = '972' + phone.substring(1);
                     }
                     const clientJid = phone + '@s.whatsapp.net';
 
-                    const reminderText = `שלום ${app.clientName || 'לקוחה יקרה'}, מזכירים לך באהבה על התור שלך מחר (${formatDateToShort(app.date)}) בשעה ${app.time} לשירות ${app.serviceName || 'בסטודיו'}.\n📍 כתובת: רחוב החצב 40, זכרון יעקב (מימין בגינה העליונה).\nמחכים לך! Yulas Studio ✨`;
+                    const reminderText = `שלום ${appt.clientName || 'לקוחה יקרה'}, מזכירים לך באהבה על התור שלך מחר (${formatDateToShort(appt.date)}) בשעה ${appt.time} לשירות ${appt.serviceName || 'בסטודיו'}.\n📍 כתובת: רחוב החצב 40, זכרון יעקב (מימין בגינה העליונה).\nמחכים לך! Yulas Studio ✨`;
 
                     const sentMsg = await sendWithRetry(clientJid, { text: reminderText }, 1);
                     saveMessageToStore(sentMsg, reminderText);
                     logOutgoingMessage(clientJid, reminderText);
-                    console.log(`✅ Reminder successfully sent to client: ${app.clientName} (${phone}) for tomorrow (${tomorrowStr}).`);
+                    console.log(`✅ Reminder successfully sent to client: ${appt.clientName} (${phone}) for tomorrow (${tomorrowStr}).`);
 
                     appointments[i].reminderSent = true;
                     updated = true;
                 } else {
-                    console.log(`⏳ Skipped reminder for ${app.clientName}: Appointment is in less than 24 hours (${diffHours.toFixed(1)} hours left).`);
+                    console.log(`⏳ Skipped reminder for ${appt.clientName}: Appointment is in less than 24 hours (${diffHours.toFixed(1)} hours left).`);
                 }
             }
         }
@@ -383,18 +411,16 @@ setInterval(checkAndSendReminders, 10 * 60 * 1000);
 // ==========================================
 
 async function connectToWhatsApp() {
-    if (isConnecting) return;
+    if (isConnecting) {
+        console.log('⏳ Already connecting to WhatsApp, skipping duplicate call');
+        return;
+    }
+
     isConnecting = true;
+    clearReconnectTimer();
 
     try {
-        if (sock) {
-            try {
-                sock.ev.removeAllListeners('connection.update');
-                sock.ev.removeAllListeners('creds.update');
-                sock.ws?.close();
-            } catch (e) {}
-            sock = null;
-        }
+        await cleanupSocket();
 
         await restoreSessionFromFirestore();
 
@@ -402,7 +428,7 @@ async function connectToWhatsApp() {
         const { version, isLatest } = await fetchLatestBaileysVersion();
         console.log(`🔄 Using WA Web version v${version.join('.')} (isLatest: ${isLatest})`);
 
-        sock = makeWASocket({
+        const newSock = makeWASocket({
             version,
             auth: state,
             printQRInTerminal: false,
@@ -419,12 +445,14 @@ async function connectToWhatsApp() {
             }
         });
 
-        sock.ev.on('creds.update', async () => {
+        sock = newSock;
+
+        newSock.ev.on('creds.update', async () => {
             await saveCreds();
             triggerDebouncedBackup();
         });
 
-        sock.ev.on('connection.update', async (update) => {
+        newSock.ev.on('connection.update', async (update) => {
             const { connection, lastDisconnect, qr } = update;
 
             if (qr) {
@@ -436,6 +464,7 @@ async function connectToWhatsApp() {
             if (connection === 'open') {
                 isConnecting = false;
                 reconnectAttempts = 0;
+                clearReconnectTimer();
                 console.log('WhatsApp connected successfully! 🚀');
                 latestQR = null;
                 triggerDebouncedBackup();
@@ -444,6 +473,10 @@ async function connectToWhatsApp() {
                 const statusCode = (lastDisconnect?.error)?.output?.statusCode;
                 const shouldReconnect = statusCode !== DisconnectReason.loggedOut && statusCode !== 401;
                 console.log(`Connection closed (status: ${statusCode}). Reconnecting:`, shouldReconnect);
+
+                if (sock === newSock) {
+                    sock = null;
+                }
 
                 if (!shouldReconnect) {
                     console.log('🧹 Logged out or unauthorized. Cleaning up local and Firestore session...');
@@ -464,6 +497,10 @@ async function connectToWhatsApp() {
         isConnecting = false;
         console.error('❌ Error in connectToWhatsApp:', error);
         scheduleReconnect(15000, connectToWhatsApp);
+    } finally {
+        if (!sock) {
+            isConnecting = false;
+        }
     }
 }
 
@@ -595,6 +632,16 @@ app.post('/send-inquiry', async (req, res) => {
         console.error('❌ Failed to send inquiry WhatsApp message:', error);
         res.status(500).json({ success: false, error: error.message });
     }
+});
+
+process.on('SIGTERM', async () => {
+    clearReconnectTimer();
+    if (backupTimeout) {
+        clearTimeout(backupTimeout);
+        backupTimeout = null;
+    }
+    await cleanupSocket();
+    process.exit(0);
 });
 
 process.on('unhandledRejection', (reason) => {
